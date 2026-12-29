@@ -2,9 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { TOOLS, runTool } from "../src/index.js";
 
-test("GET discovery manifest exposes 5 read-only tools", async () => {
+test("GET discovery manifest exposes 5 read-only tools and security headers", async () => {
   const res = await worker.fetch(new Request("https://mcp.remconequipment.com/", { method: "GET" }));
   assert.equal(res.status, 200);
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
   const body = await res.json();
   assert.equal(body.name, "remcon-conveyor-engineering");
   assert.equal(body.tools.length, 5);
@@ -19,6 +23,8 @@ test("JSON-RPC initialize, tools/list, and tools/call work end-to-end", async ()
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
     })
   );
+  assert.equal(initRes.status, 200);
+  assert.equal(initRes.headers.get("cache-control"), "no-store");
   const initBody = await initRes.json();
   assert.equal(initBody.result.serverInfo.name, "remcon-conveyor-engineering");
 
@@ -58,6 +64,57 @@ test("JSON-RPC initialize, tools/list, and tools/call work end-to-end", async ()
   assert.equal(callBody.result.structuredContent.tons_per_hr, 56.7);
   assert.equal(callBody.result.structuredContent.cubic_yd_per_hr, 466.7);
   assert.equal(callBody.result.structuredContent.belt_load_lb_per_ft, 15.75);
+});
+
+test("Hardening rejects oversized payloads, bad content types, scanner paths, and absurd inputs", async () => {
+  // 1. Unknown scanner path -> 404
+  const scanRes = await worker.fetch(
+    new Request("https://mcp.remconequipment.com/wp-login.php", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    })
+  );
+  assert.equal(scanRes.status, 404);
+
+  // 2. Missing application/json -> 415
+  const typeRes = await worker.fetch(
+    new Request("https://mcp.remconequipment.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "{}",
+    })
+  );
+  assert.equal(typeRes.status, 415);
+
+  // 3. Declared oversized Content-Length -> 413
+  const bigHeaderRes = await worker.fetch(
+    new Request("https://mcp.remconequipment.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "999999" },
+      body: "{}",
+    })
+  );
+  assert.equal(bigHeaderRes.status, 413);
+
+  // 4. Actual oversized streamed body without Content-Length -> 413
+  const hugePayload = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping", pad: "x".repeat(20000) });
+  const bigBodyRes = await worker.fetch(
+    new Request("https://mcp.remconequipment.com/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: hugePayload,
+    })
+  );
+  assert.equal(bigBodyRes.status, 413);
+
+  // 5. Out-of-range numeric inputs throw cleanly
+  assert.throws(() => runTool("size_conveyor_tph", {
+    belt_width_in: 1e9,
+    burden_depth_in: 6,
+    belt_speed_fpm: 120,
+    bulk_density_lb_ft3: 9,
+  }));
 });
 
 test("All five engineering tools compute accurate outputs with zero em dashes", () => {

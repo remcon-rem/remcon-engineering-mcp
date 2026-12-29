@@ -1,5 +1,12 @@
 // Public Read-Only Remcon Equipment Conveyor Engineering MCP Server (Cloudflare Worker)
-// Endpoint: https://mcp.remconequipment.com (Streamable HTTP JSON-RPC 2.0 MCP, zero auth, read-only)
+// Endpoint: https://mcp.remconequipment.com/mcp (Streamable HTTP JSON-RPC 2.0 MCP, zero auth, read-only)
+//
+// Security hardening:
+//   - Zero bindings (no D1, KV, R2, secrets, or outbound fetch calls)
+//   - Strict 16 KB request body limit enforced on both Content-Length and streamed chunks
+//   - Strict path allowlist (/ and /mcp) and application/json Content-Type enforcement on POST
+//   - Strict security response headers (nosniff, DENY framing, CSP default-src 'none')
+//   - Strict finite numeric bounds on all tool inputs
 //
 // Tools exposed:
 //   1. size_conveyor_tph         - Volumetric flow (yd3/hr), mass throughput (TPH), belt load (lb/ft)
@@ -10,10 +17,20 @@
 
 const SERVER_INFO = {
   name: "remcon-conveyor-engineering",
-  version: "1.0.0",
+  version: "1.0.1",
 };
 
 const PROTOCOL_VERSION = "2025-03-26";
+const MAX_BODY_BYTES = 16 * 1024;
+const ALLOWED_PATHS = new Set(["/", "/mcp"]);
+
+const SECURITY_HEADERS = {
+  "access-control-allow-origin": "*",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+};
 
 export const MATERIALS = [
   { slug: "loose_occ", name: "Loose OCC cardboard", density_lb_ft3: [5, 6, 8], smooth_incline_max_deg: 18, cleated_incline_max_deg: 30, speed_fpm: [60, 150], notes: "Wet corrugated loses friction fast; cleated belts standard above 18 degrees." },
@@ -102,17 +119,29 @@ export const TOOLS = [
 const r2 = (n) => Math.round(n * 100) / 100;
 const r1 = (n) => Math.round(n * 10) / 10;
 
+function finiteInRange(val, minExclusive, maxInclusive, label) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= minExclusive || n > maxInclusive) {
+    throw new Error(`${label} must be a finite number between ${minExclusive} and ${maxInclusive}`);
+  }
+  return n;
+}
+
 export function runTool(name, args = {}) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("Tool arguments must be a JSON object");
+  }
+
   if (name === "size_conveyor_tph") {
-    const w = Number(args.belt_width_in);
-    const d = Number(args.burden_depth_in);
-    const fpm = Number(args.belt_speed_fpm);
-    const dens = Number(args.bulk_density_lb_ft3);
+    const w = finiteInRange(args.belt_width_in, 0, 240, "belt_width_in");
+    const d = finiteInRange(args.burden_depth_in, 0, 120, "burden_depth_in");
+    const fpm = finiteInRange(args.belt_speed_fpm, 0, 5000, "belt_speed_fpm");
+    const dens = finiteInRange(args.bulk_density_lb_ft3, 0, 500, "bulk_density_lb_ft3");
     const edge = args.edge_clearance_total_in == null ? 6 : Number(args.edge_clearance_total_in);
-    const role = args.role || "baler";
-    if (!(w > 0 && d > 0 && fpm > 0 && dens > 0)) {
-      throw new Error("belt_width_in, burden_depth_in, belt_speed_fpm, and bulk_density_lb_ft3 must be > 0");
+    if (!Number.isFinite(edge) || edge < 0 || edge > 120) {
+      throw new Error("edge_clearance_total_in must be a finite number between 0 and 120");
     }
+    const role = typeof args.role === "string" ? args.role : "baler";
     const usableW = Math.max(4, w - Math.max(0, edge));
     const cfh = (usableW / 12) * (d / 12) * fpm * 60;
     const ydh = cfh / 27;
@@ -134,12 +163,11 @@ export function runTool(name, args = {}) {
   }
 
   if (name === "check_incline_geometry") {
-    let L = args.lift_ft != null ? Number(args.lift_ft) : null;
-    let R = args.run_ft != null ? Number(args.run_ft) : null;
-    let A = args.angle_deg != null ? Number(args.angle_deg) : null;
-    const count = [L, R, A].filter((v) => v !== null && Number.isFinite(v)).length;
+    let L = args.lift_ft != null ? finiteInRange(args.lift_ft, 0, 500, "lift_ft") : null;
+    let R = args.run_ft != null ? finiteInRange(args.run_ft, 0, 5000, "run_ft") : null;
+    let A = args.angle_deg != null ? finiteInRange(args.angle_deg, 0, 89.9, "angle_deg") : null;
+    const count = [L, R, A].filter((v) => v !== null).length;
     if (count < 2) throw new Error("Provide at least two of lift_ft, run_ft, or angle_deg.");
-    if (A !== null && !(A > 0 && A < 90)) throw new Error("angle_deg must be strictly between 0 and 90.");
     if (A === null) A = (Math.atan(L / R) * 180) / Math.PI;
     else if (R === null) R = L / Math.tan((A * Math.PI) / 180);
     else if (L === null) L = R * Math.tan((A * Math.PI) / 180);
@@ -159,17 +187,19 @@ export function runTool(name, args = {}) {
   }
 
   if (name === "size_hopper_capacity") {
-    const tl = Number(args.top_length_ft), tw = Number(args.top_width_ft);
-    const bl = Number(args.bottom_length_ft), bw = Number(args.bottom_width_ft);
-    const d = Number(args.depth_ft), dens = Number(args.bulk_density_lb_ft3);
-    if (![tl, tw, bl, bw, d, dens].every((v) => v > 0)) throw new Error("All hopper dimensions and density must be > 0.");
+    const tl = finiteInRange(args.top_length_ft, 0, 200, "top_length_ft");
+    const tw = finiteInRange(args.top_width_ft, 0, 200, "top_width_ft");
+    const bl = finiteInRange(args.bottom_length_ft, 0, 200, "bottom_length_ft");
+    const bw = finiteInRange(args.bottom_width_ft, 0, 200, "bottom_width_ft");
+    const d = finiteInRange(args.depth_ft, 0, 100, "depth_ft");
+    const dens = finiteInRange(args.bulk_density_lb_ft3, 0, 500, "bulk_density_lb_ft3");
     const a1 = tl * tw, a2 = bl * bw;
     const cf = (d / 3) * (a1 + a2 + Math.sqrt(a1 * a2));
     const yd = cf / 27;
     const lb = cf * dens;
     const tons = lb / 2000;
-    const tph = args.discharge_tph != null ? Number(args.discharge_tph) : null;
-    const mins = tph && tph > 0 ? (tons / tph) * 60 : null;
+    const tph = args.discharge_tph != null ? finiteInRange(args.discharge_tph, 0, 10000, "discharge_tph") : null;
+    const mins = tph !== null ? (tons / tph) * 60 : null;
     return {
       struck_volume_ft3: r1(cf),
       struck_volume_yd3: r2(yd),
@@ -212,7 +242,7 @@ export function runTool(name, args = {}) {
   }
 
   if (name === "lookup_recycling_material") {
-    const q = String(args.query || "").trim().toLowerCase();
+    const q = String(args.query || "").slice(0, 100).trim().toLowerCase();
     const matches = q
       ? MATERIALS.filter((m) => m.slug.includes(q) || m.name.toLowerCase().includes(q) || m.notes.toLowerCase().includes(q))
       : MATERIALS;
@@ -226,71 +256,133 @@ export function runTool(name, args = {}) {
   throw new Error(`Unknown tool: ${name}`);
 }
 
-function jsonRpc(id, result) {
-  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
-    status: 200,
+function jsonResponse(payload, status = 200, cacheControl = "no-store") {
+  return new Response(JSON.stringify(payload, null, 2), {
+    status,
     headers: {
+      ...SECURITY_HEADERS,
       "content-type": "application/json; charset=utf-8",
-      "access-control-allow-origin": "*",
+      "cache-control": cacheControl,
     },
   });
 }
 
-function jsonRpcError(id, code, message) {
-  return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }), {
-    status: 200,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "access-control-allow-origin": "*",
-    },
-  });
+function jsonRpc(id, result) {
+  const safeId = typeof id === "string" || typeof id === "number" ? id : null;
+  return jsonResponse({ jsonrpc: "2.0", id: safeId, result }, 200, "no-store");
+}
+
+function jsonRpcError(id, code, message, status = 200) {
+  const safeId = typeof id === "string" || typeof id === "number" ? id : null;
+  return jsonResponse({ jsonrpc: "2.0", id: safeId, error: { code, message } }, status, "no-store");
+}
+
+async function readBoundedText(request, maxBytes) {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const len = Number(declared);
+    if (!Number.isFinite(len) || len < 0 || len > maxBytes) {
+      return { tooLarge: true, text: "" };
+    }
+  }
+  if (!request.body) {
+    return { tooLarge: false, text: "" };
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore stream cancellation error
+      }
+      return { tooLarge: true, text: "" };
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { tooLarge: false, text: new TextDecoder().decode(merged) };
 }
 
 export default {
   async fetch(request) {
+    const url = new URL(request.url);
+    const pathname = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+
+    if (!ALLOWED_PATHS.has(pathname)) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { ...SECURITY_HEADERS, "cache-control": "no-store" },
+      });
+    }
+
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
         headers: {
-          "access-control-allow-origin": "*",
+          ...SECURITY_HEADERS,
           "access-control-allow-methods": "GET, POST, OPTIONS",
           "access-control-allow-headers": "content-type, accept, mcp-session-id",
+          "access-control-max-age": "86400",
         },
       });
     }
 
-    const url = new URL(request.url);
     if (request.method === "GET") {
-      return new Response(
-        JSON.stringify(
-          {
-            name: SERVER_INFO.name,
-            version: SERVER_INFO.version,
-            protocol: "Model Context Protocol (Streamable HTTP, JSON-RPC 2.0)",
-            endpoint: `${url.origin}/mcp`,
-            publisher: "Remcon Equipment, Inc. (Airway Heights, WA, building recycling equipment since 1977)",
-            website: "https://www.remconequipment.com/conveyor-calculators",
-            tools: TOOLS.map((t) => ({ name: t.name, description: t.description })),
-          },
-          null,
-          2
-        ),
-        { status: 200, headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" } }
+      return jsonResponse(
+        {
+          name: SERVER_INFO.name,
+          version: SERVER_INFO.version,
+          protocol: "Model Context Protocol (Streamable HTTP, JSON-RPC 2.0)",
+          endpoint: `${url.origin}/mcp`,
+          publisher: "Remcon Equipment, Inc. (Airway Heights, WA, building recycling equipment since 1977)",
+          website: "https://www.remconequipment.com/conveyor-calculators",
+          tools: TOOLS.map((t) => ({ name: t.name, description: t.description })),
+        },
+        200,
+        "public, max-age=300"
       );
     }
 
     if (request.method !== "POST") {
-      return new Response("Method Not Allowed", { status: 405 });
+      return new Response("Method Not Allowed", {
+        status: 405,
+        headers: { ...SECURITY_HEADERS, allow: "GET, POST, OPTIONS", "cache-control": "no-store" },
+      });
+    }
+
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.includes("application/json")) {
+      return jsonRpcError(null, -32700, "Unsupported Media Type: expected application/json", 415);
+    }
+
+    const { tooLarge, text } = await readBoundedText(request, MAX_BODY_BYTES);
+    if (tooLarge) {
+      return jsonRpcError(null, -32600, `Payload Too Large: limit is ${MAX_BODY_BYTES} bytes`, 413);
     }
 
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(text);
     } catch {
-      return jsonRpcError(null, -32700, "Parse error: invalid JSON");
+      return jsonRpcError(null, -32700, "Parse error: invalid JSON", 400);
     }
 
-    const { id = null, method, params = {} } = body || {};
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonRpcError(null, -32600, "Invalid Request: expected a JSON-RPC object", 400);
+    }
+
+    const { id = null, method, params = {} } = body;
 
     if (method === "initialize") {
       return jsonRpc(id, {
@@ -307,7 +399,7 @@ export default {
     }
     if (method === "tools/call") {
       try {
-        const out = runTool(params.name, params.arguments || {});
+        const out = runTool(params?.name, params?.arguments || {});
         return jsonRpc(id, {
           content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
           structuredContent: out,
@@ -320,6 +412,6 @@ export default {
       }
     }
 
-    return jsonRpcError(id, -32601, `Method not found: ${method}`);
+    return jsonRpcError(id, -32601, `Method not found: ${String(method || "")}`);
   },
 };
