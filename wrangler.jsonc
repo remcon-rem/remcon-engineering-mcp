@@ -1,0 +1,17 @@
+{
+  "name": "remcon-engineering-mcp",
+  "compatibility_date": "2026-12-29",
+  "main": "src/index.js",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "mcp.remconequipment.com",
+      "custom_domain": true
+    }
+  ]
+}

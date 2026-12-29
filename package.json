@@ -1,0 +1,12 @@
+{
+  "name": "remcon-engineering-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Public read-only Remcon Equipment conveyor engineering MCP server on Cloudflare Workers",
+  "scripts": {
+    "test": "node --test test/mcp.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}
