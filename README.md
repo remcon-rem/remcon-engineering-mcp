@@ -37,6 +37,10 @@ node --test test/mcp.test.mjs
 npx wrangler deploy
 ```
 
+## Glama MCP Registry Listing
+
+Browse all 5 tools, inspect the server score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector) on our [Glama MCP Server Listing](https://glama.ai/mcp/servers/remcon-rem/remcon-engineering-mcp).
+
 ## Related Resources
 - Interactive browser calculators: [remconequipment.com/conveyor-calculators](https://www.remconequipment.com/conveyor-calculators)
 - CSI Division 41 MRF bid specs: [remconequipment.com/rfp-conveyor-specifications](https://www.remconequipment.com/rfp-conveyor-specifications)
